@@ -44,94 +44,6 @@ import {
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { 
-  onSnapshot, 
-  collection, 
-  doc, 
-  setDoc, 
-  updateDoc, 
-  deleteDoc, 
-  getDoc, 
-  getDocs,
-  query,
-  where,
-  addDoc,
-  writeBatch
-} from 'firebase/firestore';
-import { 
-  onAuthStateChanged, 
-  signInWithEmailAndPassword, 
-  signOut,
-  signInWithPopup,
-  GoogleAuthProvider
-} from 'firebase/auth';
-import { db, auth } from './firebase';
-
-// Error Handling Spec for Firestore Permissions
-enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
-}
-
-interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId: string | undefined;
-    email: string | null | undefined;
-    emailVerified: boolean | undefined;
-    isAnonymous: boolean | undefined;
-    tenantId: string | null | undefined;
-    providerInfo: {
-      providerId: string;
-      displayName: string | null;
-      email: string | null;
-      photoUrl: string | null;
-    }[];
-  }
-}
-
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  let errorMessage = error instanceof Error ? error.message : String(error);
-  
-  console.error(`Firestore Error [${operationType}] at ${path}:`, error);
-
-  // Traduzir erros comuns do Firestore
-  if (errorMessage.includes('Missing or insufficient permissions')) {
-    errorMessage = 'Permissão insuficiente para realizar esta operação. Verifique se você tem autorização.';
-  } else if (errorMessage.includes('Quota exceeded')) {
-    errorMessage = 'Cota do banco de dados excedida. Por favor, tente novamente amanhã.';
-  } else if (errorMessage.includes('No document to update')) {
-    errorMessage = 'Erro: O documento que você está tentando editar não foi encontrado no servidor. Por favor, recarregue a página.';
-  }
-
-  const errInfo: FirestoreErrorInfo = {
-    error: errorMessage,
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData.map(provider => ({
-        providerId: provider.providerId,
-        displayName: provider.displayName,
-        email: provider.email,
-        photoUrl: provider.photoURL
-      })) || []
-    },
-    operationType,
-    path
-  }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  alert(`Erro: ${errorMessage}`);
-  throw new Error(JSON.stringify(errInfo));
-}
 
 // Error Boundary Component
 class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean, error: any }> {
@@ -242,16 +154,17 @@ export default function App() {
 
 function MainApp() {
   const [user, setUser] = useState<AppUser | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
   const [loginForm, setLoginForm] = useState({ username: '', password: '' });
   const [loginError, setLoginError] = useState('');
   const [isRegistering, setIsRegistering] = useState(false);
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   
   const [initialBalance, setInitialBalance] = useState<number>(10000000);
   const [isEditingBalance, setIsEditingBalance] = useState(false);
   const [tempBalance, setTempBalance] = useState(initialBalance.toString());
   const [balancePassword, setBalancePassword] = useState('');
-  const [isLoading, setIsLoading] = useState(true);
-  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   const [expenses, setExpenses] = useState<Expense[]>([]);
@@ -309,295 +222,131 @@ function MainApp() {
     role: 'standard',
   });
 
-  console.log("MainApp render - user:", user?.username, "isLoading:", isLoading, "isAuthReady:", isAuthReady);
-
   const [newSavedReportName, setNewSavedReportName] = useState('');
 
-  // Firebase Auth Listener
-  useEffect(() => {
-    let unsubUserDoc: (() => void) | null = null;
+  const showToast = (message: string, type: 'success' | 'error' = 'success') => {
+    setToast({ message, type });
+    setTimeout(() => {
+      setToast(prev => (prev?.message === message ? null : prev));
+    }, 3500);
+  };
 
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      console.log("Auth state changed - firebaseUser:", firebaseUser?.email || "none");
-      
-      if (unsubUserDoc) {
-        unsubUserDoc();
-        unsubUserDoc = null;
-      }
-
-      if (firebaseUser) {
-        // Listen to current user document in real-time
-        unsubUserDoc = onSnapshot(doc(db, 'users', firebaseUser.uid), async (snapshot) => {
-          if (snapshot.exists()) {
-            const userData = snapshot.data();
-            const username = userData.username || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
-            let role = userData.role || 'standard';
-            
-            // FORÇA O PAPEL DE VISUALIZADOR PARA USUÁRIOS ESPECÍFICOS
-            const lowerUsername = username.toLowerCase();
-            const lowerEmail = firebaseUser.email?.toLowerCase() || '';
-            const userId = firebaseUser.uid;
-            
-            if (lowerUsername.includes('sérgio') || 
-                lowerUsername.includes('sergio') || 
-                lowerUsername.includes('semarg') ||
-                lowerUsername.includes('hwlnld') || // ID detectado no banner
-                userId === 'hwlnldnofweyg3zillhp' ||
-                lowerEmail.includes('semarg')) {
-              role = 'viewer';
-              console.log("ACESSO RESTRITO CRÍTICO ATIVADO PARA: " + username);
-            }
-            
-            console.log(`Usuário logado: ${username} | Papel: ${role}`);
-            
-            setUser({
-              id: firebaseUser.uid,
-              username: username,
-              role: role as 'admin' | 'standard' | 'viewer'
-            });
-            setIsAuthReady(true);
-          } else {
-            // Se o documento não existe no UID do Auth, mas o email é do nosso sistema de login manual
-            if (firebaseUser.email?.endsWith('@serenna.mall')) {
-              const docId = firebaseUser.email.split('@')[0];
-              try {
-                const oldDoc = await getDoc(doc(db, 'users', docId));
-                if (oldDoc.exists()) {
-                  const userData = oldDoc.data();
-                  // Migra o documento antigo para o novo UID do Auth
-                  await setDoc(doc(db, 'users', firebaseUser.uid), {
-                    ...userData,
-                    id: firebaseUser.uid
-                  });
-                  try {
-                    await deleteDoc(doc(db, 'users', docId));
-                  } catch (e) {
-                    console.warn('Could not delete old user doc', e);
-                  }
-                  // O listener onSnapshot vai disparar novamente agora que o documento existe
-                  return;
-                }
-              } catch (err) {
-                console.error('Migration error:', err);
-              }
-            }
-
-            // New user from Google or other provider
-            const newUser: AppUser = {
-              id: firebaseUser.uid,
-              username: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User',
-              role: firebaseUser.email === 'camillasites@gmail.com' ? 'admin' : 'standard'
-            };
-            
-            // Special check for Sérgio/semarg even for Google login if not already in DB
-            const lowerUsername = newUser.username.toLowerCase();
-            if (lowerUsername === 'sérgio' || lowerUsername === 'sergio' || lowerUsername === 'semarg') {
-              newUser.role = 'viewer';
-            }
-
-            try {
-              await setDoc(doc(db, 'users', firebaseUser.uid), {
-                username: newUser.username,
-                role: newUser.role
-              });
-              setUser(newUser);
-            } catch (err) {
-              console.error('Error creating new user doc:', err);
-              setUser(newUser); // Fallback
-            }
-            setIsAuthReady(true);
-          }
-        }, (err) => {
-          console.error('User doc listener error:', err);
-          setIsAuthReady(true);
-        });
-      } else {
-        setUser(null);
-        setIsAuthReady(true);
-      }
-    });
-
-    return () => {
-      unsubscribe();
-      if (unsubUserDoc) unsubUserDoc();
+  const apiFetch = async (url: string, options: RequestInit = {}, tokenOverride?: string | null) => {
+    const token = tokenOverride !== undefined ? tokenOverride : authToken;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(options.headers as Record<string, string> | undefined),
     };
-  }, []);
-
-  // Firestore Data Listeners
-  useEffect(() => {
-    if (!isAuthReady || !user) {
-      if (isAuthReady && !user) setIsLoading(false);
-      return;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
     }
-
-    const unsubSettings = onSnapshot(doc(db, 'settings', 'initialBalance'), (snapshot: any) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        const val = data?.value;
-        setInitialBalance(typeof val === 'number' ? val : parseFloat(val) || 0);
-      } else if (user?.role === 'admin') {
-        setDoc(snapshot.ref, { key: 'initialBalance', value: '10000000' }).catch(e => console.warn('Could not set initial balance', e));
-      }
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'settings/initialBalance'));
-
-    const unsubExpenses = onSnapshot(collection(db, 'expenses'), (snapshot) => {
-      const exps = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Expense));
-      setExpenses(exps);
-      setIsLoading(false);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'expenses'));
-
-    const unsubSuppliers = onSnapshot(collection(db, 'suppliers'), (snapshot) => {
-      const supps = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Supplier));
-      setSuppliers(supps);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'suppliers'));
-
-    const unsubClients = onSnapshot(collection(db, 'clients'), (snapshot) => {
-      const cls = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Client));
-      setClients(cls);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'clients'));
-
-    const unsubCostCenters = onSnapshot(collection(db, 'cost_centers'), (snapshot) => {
-      const ccs = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as CostCenter));
-      setCostCenters(ccs);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'cost_centers'));
-
-    const unsubReports = onSnapshot(collection(db, 'saved_reports'), (snapshot) => {
-      const reports = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as SavedReport));
-      setSavedReports(reports);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'saved_reports'));
-
-    let unsubAllUsers: (() => void) | null = null;
-    if (user.role === 'admin' || user.role === 'viewer') {
-      unsubAllUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
-        const users = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as AppUser));
-        setAllUsers(users);
-      }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
+    const response = await fetch(url, { ...options, headers });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401 && token) {
+      setUser(null);
+      setAuthToken(null);
+      setLoginError('Sessão expirada. Faça login novamente.');
+      throw new Error(data.message || 'Sessão expirada.');
     }
+    if (!response.ok) {
+      throw new Error(data.message || 'Erro na operação.');
+    }
+    return data;
+  };
 
-    return () => {
-      unsubSettings();
-      unsubExpenses();
-      unsubSuppliers();
-      unsubClients();
-      unsubCostCenters();
-      unsubReports();
-      if (unsubAllUsers) unsubAllUsers();
-    };
-  }, [isAuthReady, user]);
+  const fetchAllData = async (tokenOverride?: string | null, activeUserOverride?: AppUser | null) => {
+    const token = tokenOverride !== undefined ? tokenOverride : authToken;
+    const activeUser = activeUserOverride !== undefined ? activeUserOverride : user;
+    if (!token || !activeUser) return;
+
+    const data = await apiFetch('/api/data', { method: 'GET' }, token);
+    setInitialBalance(typeof data.initialBalance === 'number' ? data.initialBalance : parseFloat(data.initialBalance) || 0);
+    setExpenses(Array.isArray(data.expenses) ? data.expenses : []);
+    setSuppliers(Array.isArray(data.suppliers) ? data.suppliers : []);
+    setClients(Array.isArray(data.clients) ? data.clients : []);
+    setCostCenters(Array.isArray(data.costCenters) ? data.costCenters : []);
+    setSavedReports(Array.isArray(data.savedReports) ? data.savedReports : []);
+
+    if (activeUser.role === 'admin' || activeUser.role === 'viewer') {
+      const usersList = await apiFetch('/api/users', { method: 'GET' }, token);
+      setAllUsers(Array.isArray(usersList) ? usersList : []);
+    } else {
+      setAllUsers([]);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
+    setIsLoading(true);
     try {
-      const q = query(collection(db, 'users'), where('username', '==', loginForm.username));
-      const querySnapshot = await getDocs(q);
-      
-      if (querySnapshot.empty) {
-        setLoginError('Usuário não encontrado');
-        return;
-      }
-
-      // Procura o documento que tem a senha correta (ignora documentos duplicados sem senha)
-      const userDoc = querySnapshot.docs.find(doc => doc.data().password === loginForm.password);
-      
-      if (!userDoc) {
-        setLoginError('Senha incorreta');
-        return;
-      }
-
-      const userData = userDoc.data();
-      const dummyEmail = `${userDoc.id}@serenna.mall`;
-      
-      try {
-        await signInWithEmailAndPassword(auth, dummyEmail, loginForm.password);
-      } catch (authErr: any) {
-        if (authErr.code === 'auth/user-not-found' || authErr.code === 'auth/invalid-credential') {
-          try {
-            const { createUserWithEmailAndPassword } = await import('firebase/auth');
-            await createUserWithEmailAndPassword(auth, dummyEmail, loginForm.password);
-          } catch (createErr: any) {
-            setLoginError('Erro ao criar conta de acesso: ' + createErr.message);
-          }
-        } else {
-          setLoginError('Erro na autenticação: ' + authErr.message);
-        }
-      }
-    } catch (err) {
-      console.error('Login error:', err);
-      setLoginError('Erro ao conectar com o banco de dados');
-    }
-  };
-
-  const handleGoogleLogin = async () => {
-    try {
-      const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
-    } catch (error: any) {
-      if (error.code === 'auth/unauthorized-domain') {
-        setLoginError('Erro: Domínio não autorizado no Firebase. Por favor, adicione este domínio nas configurações de Autenticação do Console do Firebase.');
-      } else {
-        setLoginError('Erro ao entrar com Google: ' + error.message);
-      }
+      const data = await apiFetch(
+        '/api/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            username: loginForm.username.trim(),
+            password: loginForm.password,
+          }),
+        },
+        null
+      );
+      setAuthToken(data.token);
+      setUser(data.user);
+      setLoginForm({ username: '', password: '' });
+      await fetchAllData(data.token, data.user);
+    } catch (err: any) {
+      setLoginError(err?.message || 'Usuário ou senha inválidos');
+    } finally {
+      setIsLoading(false);
     }
   };
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
-    
+
     if (loginForm.password.length < 4) {
       setLoginError('A senha deve ter pelo menos 4 caracteres');
       return;
     }
 
+    setIsLoading(true);
     try {
-      // Check if username already exists
-      const q = query(collection(db, 'users'), where('username', '==', loginForm.username));
-      const querySnapshot = await getDocs(q);
-      if (!querySnapshot.empty) {
-        setLoginError('Este nome de usuário já está em uso');
-        return;
-      }
-
-      // If no users exist in the database, make this one admin. Otherwise standard.
-      const allUsersSnapshot = await getDocs(collection(db, 'users'));
-      let role = allUsersSnapshot.empty ? 'admin' : 'standard';
-      
-      // Special check for Sérgio/semarg even for manual registration
-      const lowerUsername = loginForm.username.toLowerCase();
-      if (lowerUsername === 'sérgio' || lowerUsername === 'sergio' || lowerUsername === 'semarg') {
-        role = 'viewer';
-      }
-      
-      const dummyEmail = `${loginForm.username}@serenna.mall`;
-      const { createUserWithEmailAndPassword } = await import('firebase/auth');
-      const userCredential = await createUserWithEmailAndPassword(auth, dummyEmail, loginForm.password);
-      
-      await setDoc(doc(db, 'users', userCredential.user.uid), {
-        username: loginForm.username,
-        password: loginForm.password,
-        role: role
-      });
-
+      const data = await apiFetch(
+        '/api/register',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            username: loginForm.username.trim(),
+            password: loginForm.password,
+          }),
+        },
+        null
+      );
+      setAuthToken(data.token);
+      setUser(data.user);
       setIsRegistering(false);
-      alert('Conta criada com sucesso! Você já está logado.');
+      setLoginForm({ username: '', password: '' });
+      await fetchAllData(data.token, data.user);
+      showToast('Conta criada com sucesso! Você já está logado.');
     } catch (err: any) {
-      console.error('Registration error:', err);
-      let message = 'Erro ao criar conta: ' + err.message;
-      if (err.code === 'auth/email-already-in-use') {
-        message = 'Este nome de usuário já está em uso. Tente outro ou faça login.';
-      } else if (err.code === 'auth/weak-password') {
-        message = 'A senha é muito fraca.';
-      } else if (err.code === 'auth/invalid-email') {
-        message = 'Nome de usuário inválido.';
-      }
-      setLoginError(message);
+      setLoginError(err?.message || 'Erro ao criar conta');
+    } finally {
+      setIsLoading(false);
     }
   };
 
-  const handleLogout = async () => {
-    await signOut(auth);
+  const handleLogout = () => {
+    setAuthToken(null);
     setUser(null);
+    setExpenses([]);
+    setSuppliers([]);
+    setClients([]);
+    setCostCenters([]);
+    setSavedReports([]);
+    setAllUsers([]);
+    setCurrentView('dashboard');
   };
 
   const exportToExcel = () => {
@@ -706,16 +455,21 @@ function MainApp() {
   const quickAddSupplier = async () => {
     try {
       const { isOpen, ...supplierData } = quickSupplierModal;
-      const docRef = await addDoc(collection(db, 'suppliers'), supplierData);
-      const newSupp = { ...supplierData, id: docRef.id } as Supplier;
+      const res = await apiFetch('/api/suppliers', {
+        method: 'POST',
+        body: JSON.stringify(supplierData),
+      });
+      const newSupp = res.supplier as Supplier;
+      await fetchAllData();
       if (editingId) {
         setEditForm({ ...editForm, supplier: newSupp.name });
       } else {
         setNewExpense({ ...newExpense, supplier: newSupp.name });
       }
       setQuickSupplierModal({ isOpen: false, name: '', contact: '', email: '', category: '' });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'suppliers');
+      showToast('Fornecedor cadastrado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao cadastrar fornecedor.', 'error');
     }
   };
 
@@ -789,27 +543,29 @@ function MainApp() {
 
   const handleSaveBalance = async () => {
     if (user?.role === 'viewer') {
-      alert('Apenas visualização. Operação não permitida.');
+      showToast('Apenas visualização. Operação não permitida.', 'error');
       setIsEditingBalance(false);
       return;
     }
-    // Handle Brazilian format (replace comma with dot and remove thousands separator)
     const sanitizedBalance = tempBalance.replace(/\./g, '').replace(',', '.');
     const newBalance = parseFloat(sanitizedBalance);
     
     if (isNaN(newBalance)) {
-      alert('Por favor, insira um valor válido.');
+      showToast('Por favor, insira um valor válido.', 'error');
       return;
     }
 
     try {
-      await setDoc(doc(db, 'settings', 'initialBalance'), { key: 'initialBalance', value: newBalance.toString() });
+      await apiFetch('/api/balance', {
+        method: 'POST',
+        body: JSON.stringify({ initialBalance: newBalance }),
+      });
       setInitialBalance(newBalance);
       setIsEditingBalance(false);
       setBalancePassword('');
-      alert('Saldo inicial atualizado com sucesso!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'settings/initialBalance');
+      showToast('Saldo inicial atualizado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao atualizar saldo inicial.', 'error');
     }
   };
 
@@ -822,9 +578,8 @@ function MainApp() {
   };
 
   const addExpense = async () => {
-    console.log("Tentativa de adicionar despesa. Papel do usuário:", user?.role);
     if (user?.role === 'viewer') {
-      alert('Apenas visualização. Operação não permitida.');
+      showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     const newExpenses = [];
@@ -857,13 +612,11 @@ function MainApp() {
     }
 
     try {
-      const batch = writeBatch(db);
-      newExpenses.forEach(exp => {
-        const docRef = doc(collection(db, 'expenses'));
-        batch.set(docRef, exp);
+      await apiFetch('/api/expenses', {
+        method: 'POST',
+        body: JSON.stringify(newExpenses),
       });
-      await batch.commit();
-      
+      await fetchAllData();
       setNewExpense({
         date: new Date().toISOString().split('T')[0],
         dueDate: '',
@@ -872,8 +625,9 @@ function MainApp() {
         amount: 0,
         installments: 1,
       });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'expenses');
+      showToast('Lançamento adicionado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao adicionar lançamento.', 'error');
     }
   };
 
@@ -900,7 +654,7 @@ function MainApp() {
     const isRestricted = username.includes('semarg') || username.includes('sergio') || username.includes('sérgio') || username.includes('hwlnld');
     
     if (!editingId || user?.role === 'viewer' || isRestricted) {
-      alert(`BLOQUEIO DE SEGURANÇA: Seu usuário (${user?.username}) está em modo de APENAS VISUALIZAÇÃO.`);
+      showToast(`BLOQUEIO DE SEGURANÇA: Seu usuário (${user?.username}) está em modo de APENAS VISUALIZAÇÃO.`, 'error');
       return;
     }
     const { id, ...dataToUpdate } = editForm as any;
@@ -908,12 +662,16 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await updateDoc(doc(db, 'expenses', editingId), cleanData);
+      await apiFetch(`/api/expenses/${editingId}`, {
+        method: 'PUT',
+        body: JSON.stringify(cleanData),
+      });
+      await fetchAllData();
       setEditingId(null);
       setEditForm({});
-      alert('Alterações salvas com sucesso!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `expenses/${editingId}`);
+      showToast('Alterações salvas com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao salvar alterações.', 'error');
     }
   };
 
@@ -924,7 +682,7 @@ function MainApp() {
   const executeDelete = async () => {
     const isSemarg = user?.username?.toLowerCase() === 'semarg' || user?.username?.toLowerCase() === 'sérgio' || user?.username?.toLowerCase() === 'sergio';
     if (!deleteModal.id || user?.role === 'viewer' || isSemarg) {
-      if (user?.role === 'viewer' || isSemarg) alert('Apenas visualização. Operação não permitida.');
+      if (user?.role === 'viewer' || isSemarg) showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
 
@@ -941,28 +699,34 @@ function MainApp() {
       const path = deleteModal.type === 'expense' ? 'expenses' : 
                    deleteModal.type === 'supplier' ? 'suppliers' : 
                    deleteModal.type === 'client' ? 'clients' :
-                   deleteModal.type === 'costCenter' ? 'cost_centers' :
+                   deleteModal.type === 'costCenter' ? 'cost-centers' :
                    deleteModal.type === 'user' ? 'users' :
-                   'saved_reports';
+                   'saved-reports';
       
-      await deleteDoc(doc(db, path, deleteModal.id));
+      await apiFetch(`/api/${path}/${deleteModal.id}`, { method: 'DELETE' });
+      await fetchAllData();
       setDeleteModal({ isOpen: false, id: '', type: 'expense', error: '' });
-      alert('Item excluído com sucesso!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `${deleteModal.type}/${deleteModal.id}`);
+      showToast('Item excluído com sucesso!');
+    } catch (err: any) {
+      setDeleteModal({ ...deleteModal, error: err?.message || 'Erro ao excluir item.' });
     }
   };
 
   const addCostCenter = async () => {
     if (user?.role === 'viewer') {
-      alert('Apenas visualização. Operação não permitida.');
+      showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     try {
-      await addDoc(collection(db, 'cost_centers'), newCostCenter);
+      await apiFetch('/api/cost-centers', {
+        method: 'POST',
+        body: JSON.stringify(newCostCenter),
+      });
+      await fetchAllData();
       setNewCostCenter({ name: '', budget: 0 });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'cost_centers');
+      showToast('Centro de custo cadastrado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao cadastrar centro de custo.', 'error');
     }
   };
 
@@ -986,7 +750,7 @@ function MainApp() {
   const saveEditCostCenter = async () => {
     const isSemarg = user?.username?.toLowerCase() === 'semarg' || user?.username?.toLowerCase() === 'sérgio' || user?.username?.toLowerCase() === 'sergio';
     if (!editingCostCenterId || user?.role === 'viewer' || isSemarg) {
-      if (user?.role === 'viewer' || isSemarg) alert('Apenas visualização. Operação não permitida.');
+      if (user?.role === 'viewer' || isSemarg) showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     const { id, ...dataToUpdate } = editCostCenterForm as any;
@@ -994,18 +758,22 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await updateDoc(doc(db, 'cost_centers', editingCostCenterId), cleanData);
+      await apiFetch(`/api/cost-centers/${editingCostCenterId}`, {
+        method: 'PUT',
+        body: JSON.stringify(cleanData),
+      });
+      await fetchAllData();
       setEditingCostCenterId(null);
       setEditCostCenterForm({});
-      alert('Centro de custo atualizado com sucesso!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `cost_centers/${editingCostCenterId}`);
+      showToast('Centro de custo atualizado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao atualizar centro de custo.', 'error');
     }
   };
 
   const saveReportTemplate = async () => {
     if (user?.role === 'viewer') {
-      alert('Apenas visualização. Operação não permitida.');
+      showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     const reportData = {
@@ -1015,10 +783,15 @@ function MainApp() {
       filterSupplier
     };
     try {
-      await addDoc(collection(db, 'saved_reports'), reportData);
+      await apiFetch('/api/saved-reports', {
+        method: 'POST',
+        body: JSON.stringify(reportData),
+      });
+      await fetchAllData();
       setNewSavedReportName('');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'saved_reports');
+      showToast('Modelo de relatório salvo com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao salvar relatório.', 'error');
     }
   };
 
@@ -1029,14 +802,19 @@ function MainApp() {
 
   const addSupplier = async () => {
     if (user?.role === 'viewer') {
-      alert('Apenas visualização. Operação não permitida.');
+      showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     try {
-      await addDoc(collection(db, 'suppliers'), newSupplier);
+      await apiFetch('/api/suppliers', {
+        method: 'POST',
+        body: JSON.stringify(newSupplier),
+      });
+      await fetchAllData();
       setNewSupplier({ name: '', contact: '', email: '', category: '' });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'suppliers');
+      showToast('Fornecedor cadastrado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao cadastrar fornecedor.', 'error');
     }
   };
 
@@ -1060,7 +838,7 @@ function MainApp() {
   const saveEditSupplier = async () => {
     const isSemarg = user?.username?.toLowerCase() === 'semarg' || user?.username?.toLowerCase() === 'sérgio' || user?.username?.toLowerCase() === 'sergio';
     if (!editingSupplierId || user?.role === 'viewer' || isSemarg) {
-      if (user?.role === 'viewer' || isSemarg) alert('Apenas visualização. Operação não permitida.');
+      if (user?.role === 'viewer' || isSemarg) showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     const { id, ...dataToUpdate } = editSupplierForm as any;
@@ -1068,25 +846,34 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await updateDoc(doc(db, 'suppliers', editingSupplierId), cleanData);
+      await apiFetch(`/api/suppliers/${editingSupplierId}`, {
+        method: 'PUT',
+        body: JSON.stringify(cleanData),
+      });
+      await fetchAllData();
       setEditingSupplierId(null);
       setEditSupplierForm({});
-      alert('Fornecedor atualizado com sucesso!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `suppliers/${editingSupplierId}`);
+      showToast('Fornecedor atualizado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao atualizar fornecedor.', 'error');
     }
   };
 
   const addClient = async () => {
     if (user?.role === 'viewer') {
-      alert('Apenas visualização. Operação não permitida.');
+      showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     try {
-      await addDoc(collection(db, 'clients'), newClient);
+      await apiFetch('/api/clients', {
+        method: 'POST',
+        body: JSON.stringify(newClient),
+      });
+      await fetchAllData();
       setNewClient({ name: '', contact: '', email: '', project: '' });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'clients');
+      showToast('Cliente cadastrado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao cadastrar cliente.', 'error');
     }
   };
 
@@ -1100,7 +887,6 @@ function MainApp() {
     e.preventDefault();
     if (!newUserForm.username || !newUserForm.password || user?.role === 'viewer') return;
     
-    // Enforce viewer role for Sérgio or semarg if requested
     const roleToSave = newUserForm.username.toLowerCase() === 'sérgio' || 
                        newUserForm.username.toLowerCase() === 'sergio' ||
                        newUserForm.username.toLowerCase() === 'semarg'
@@ -1108,16 +894,20 @@ function MainApp() {
       : (newUserForm.role || 'standard');
 
     try {
-      // We use a random ID for Firestore, but the username is unique
-      await addDoc(collection(db, 'users'), {
-        username: newUserForm.username,
-        password: newUserForm.password,
-        role: roleToSave
+      await apiFetch('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: newUserForm.username,
+          password: newUserForm.password,
+          role: roleToSave
+        }),
       });
+      await fetchAllData();
+      const createdName = newUserForm.username;
       setNewUserForm({ username: '', password: '', role: 'standard' });
-      alert(`Usuário ${newUserForm.username} cadastrado com sucesso!${roleToSave === 'viewer' ? ' (Definido como Apenas Visualização)' : ''}`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'users');
+      showToast(`Usuário ${createdName} cadastrado com sucesso!${roleToSave === 'viewer' ? ' (Apenas Visualização)' : ''}`);
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao cadastrar usuário.', 'error');
     }
   };
 
@@ -1125,9 +915,13 @@ function MainApp() {
     if (u.id === user?.id || user?.role === 'viewer') return;
     const newRole = u.role === 'admin' ? 'standard' : u.role === 'standard' ? 'viewer' : 'admin';
     try {
-      await updateDoc(doc(db, 'users', u.id), { role: newRole });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${u.id}`);
+      await apiFetch(`/api/users/${u.id}/role`, {
+        method: 'PUT',
+        body: JSON.stringify({ role: newRole }),
+      });
+      await fetchAllData();
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao alterar nível de acesso.', 'error');
     }
   };
 
@@ -1145,7 +939,7 @@ function MainApp() {
   const saveEditClient = async () => {
     const isSemarg = user?.username?.toLowerCase() === 'semarg' || user?.username?.toLowerCase() === 'sérgio' || user?.username?.toLowerCase() === 'sergio';
     if (!editingClientId || user?.role === 'viewer' || isSemarg) {
-      if (user?.role === 'viewer' || isSemarg) alert('Apenas visualização. Operação não permitida.');
+      if (user?.role === 'viewer' || isSemarg) showToast('Apenas visualização. Operação não permitida.', 'error');
       return;
     }
     const { id, ...dataToUpdate } = editClientForm as any;
@@ -1153,12 +947,16 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await updateDoc(doc(db, 'clients', editingClientId), cleanData);
+      await apiFetch(`/api/clients/${editingClientId}`, {
+        method: 'PUT',
+        body: JSON.stringify(cleanData),
+      });
+      await fetchAllData();
       setEditingClientId(null);
       setEditClientForm({});
-      alert('Cliente atualizado com sucesso!');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `clients/${editingClientId}`);
+      showToast('Cliente atualizado com sucesso!');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao atualizar cliente.', 'error');
     }
   };
 
@@ -1247,28 +1045,6 @@ function MainApp() {
             >
               {isRegistering ? 'Já tenho uma conta? Entrar' : 'Não tem conta? Criar agora'}
             </button>
-
-            {!isRegistering && (
-              <>
-                <div className="relative my-6">
-                  <div className="absolute inset-0 flex items-center">
-                    <div className="w-full border-t border-neutral-200"></div>
-                  </div>
-                  <div className="relative flex justify-center text-xs uppercase">
-                    <span className="bg-white px-2 text-neutral-500 font-bold">Ou</span>
-                  </div>
-                </div>
-
-                <button 
-                  type="button"
-                  onClick={handleGoogleLogin}
-                  className="w-full bg-white border border-neutral-300 text-neutral-700 font-bold py-3.5 rounded-xl hover:bg-neutral-50 transition-all flex items-center justify-center gap-3 shadow-sm"
-                >
-                  <img src="https://www.google.com/favicon.ico" alt="Google" className="w-5 h-5" />
-                  Entrar com Google
-                </button>
-              </>
-            )}
           </form>
           
           <p className="text-center text-neutral-400 text-xs mt-8 uppercase tracking-widest font-semibold">
@@ -1281,6 +1057,25 @@ function MainApp() {
 
   return (
     <div className="min-h-screen bg-neutral-100 text-neutral-900 font-sans flex">
+      {toast && (
+        <div
+          className={`fixed top-4 right-4 z-[60] flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-sm font-semibold ${
+            toast.type === 'error'
+              ? 'bg-red-50 text-red-700 border-red-200'
+              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+          }`}
+        >
+          {toast.type === 'error' ? <AlertCircle size={18} /> : <Check size={18} />}
+          <span>{toast.message}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="ml-2 opacity-60 hover:opacity-100"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
       
       {/* Mobile Sidebar Overlay */}
       {isMobileMenuOpen && (
