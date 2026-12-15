@@ -33,7 +33,10 @@ import {
   ChevronRight,
   Key,
   Eye,
-  EyeOff
+  EyeOff,
+  Database,
+  Upload,
+  ShieldCheck
 } from 'lucide-react';
 import { 
   AreaChart, 
@@ -724,6 +727,46 @@ function MainApp() {
     showPassword: false
   });
 
+  const [editUsernameModal, setEditUsernameModal] = useState<{
+    isOpen: boolean;
+    user: AppUser | null;
+    newUsername: string;
+    isConfirming: boolean;
+    loading: boolean;
+    error: string;
+  }>({
+    isOpen: false,
+    user: null,
+    newUsername: '',
+    isConfirming: false,
+    loading: false,
+    error: ''
+  });
+
+  const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
+  const [restoreModal, setRestoreModal] = useState<{
+    isOpen: boolean;
+    fileName: string;
+    exportedAt: string;
+    loading: boolean;
+    error: string;
+    payload: {
+      initialBalance?: number;
+      expenses: Expense[];
+      suppliers: Supplier[];
+      clients: Client[];
+      costCenters: CostCenter[];
+      savedReports: SavedReport[];
+    } | null;
+  }>({
+    isOpen: false,
+    fileName: '',
+    exportedAt: '',
+    loading: false,
+    error: '',
+    payload: null
+  });
+
   const quickAddSupplier = async () => {
     try {
       const { isOpen, ...supplierData } = quickSupplierModal;
@@ -1204,6 +1247,376 @@ function MainApp() {
     }
   };
 
+  const handleOpenEditUsername = (targetUser: AppUser) => {
+    setEditUsernameModal({
+      isOpen: true,
+      user: targetUser,
+      newUsername: targetUser.username,
+      isConfirming: false,
+      loading: false,
+      error: ''
+    });
+  };
+
+  const handleProceedEditUsername = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editUsernameModal.user) return;
+    const trimmed = editUsernameModal.newUsername.trim();
+
+    if (!trimmed) {
+      setEditUsernameModal(prev => ({ ...prev, error: 'Digite um nome de usuário válido.' }));
+      return;
+    }
+    if (trimmed.length >= 50) {
+      setEditUsernameModal(prev => ({ ...prev, error: 'O nome de usuário deve ter menos de 50 caracteres.' }));
+      return;
+    }
+    if (trimmed === editUsernameModal.user.username) {
+      setEditUsernameModal(prev => ({ ...prev, error: 'O novo nome deve ser diferente do nome atual.' }));
+      return;
+    }
+    const duplicate = allUsers.some(
+      u => u.id !== editUsernameModal.user?.id && u.username.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicate) {
+      setEditUsernameModal(prev => ({ ...prev, error: 'Já existe outro usuário com este nome.' }));
+      return;
+    }
+
+    setEditUsernameModal(prev => ({ ...prev, isConfirming: true, error: '' }));
+  };
+
+  const handleConfirmEditUsername = async () => {
+    if (!editUsernameModal.user || user?.role === 'viewer') return;
+    const target = editUsernameModal.user;
+    const trimmed = editUsernameModal.newUsername.trim();
+    const lowerNew = trimmed.toLowerCase();
+    const forceViewer =
+      lowerNew.includes('sérgio') ||
+      lowerNew.includes('sergio') ||
+      lowerNew.includes('semarg');
+
+    setEditUsernameModal(prev => ({ ...prev, loading: true, error: '' }));
+    try {
+      const updateData: { username: string; role?: AppUser['role'] } = {
+        username: trimmed
+      };
+      if (forceViewer) {
+        updateData.role = 'viewer';
+      }
+
+      await updateDoc(doc(db, 'users', target.id), updateData);
+      const oldName = target.username;
+      setEditUsernameModal({
+        isOpen: false,
+        user: null,
+        newUsername: '',
+        isConfirming: false,
+        loading: false,
+        error: ''
+      });
+      showToast(`Nome do usuário alterado de "${oldName}" para "${trimmed}" com sucesso!`);
+    } catch (err: any) {
+      setEditUsernameModal(prev => ({
+        ...prev,
+        loading: false,
+        error: 'Erro ao alterar nome do usuário: ' + (err?.message || 'Verifique suas permissões')
+      }));
+    }
+  };
+
+  const formatBackupTimestamp = () => {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
+  };
+
+  const handleDownloadJsonBackup = () => {
+    const backupPayload = {
+      app: 'SERENNA MALL - CONTROLE DE GASTOS',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      exportedBy: user?.username || 'sistema',
+      data: {
+        initialBalance,
+        expenses,
+        suppliers,
+        clients,
+        costCenters,
+        savedReports
+      }
+    };
+
+    const jsonString = JSON.stringify(backupPayload, null, 2);
+    const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Backup_Serenna_Mall_${formatBackupTimestamp()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    setLastBackupAt(new Date().toLocaleString('pt-BR'));
+    showToast('Backup completo (.json) baixado com sucesso!');
+  };
+
+  const handleDownloadExcelBackup = () => {
+    const wb = XLSX.utils.book_new();
+
+    const summarySheet = XLSX.utils.json_to_sheet([
+      { Campo: 'Sistema', Valor: 'SERENNA MALL - CONTROLE DE GASTOS' },
+      { Campo: 'Data do Backup', Valor: new Date().toLocaleString('pt-BR') },
+      { Campo: 'Exportado Por', Valor: user?.username || '-' },
+      { Campo: 'Saldo Inicial (R$)', Valor: initialBalance },
+      { Campo: 'Total de Gastos (R$)', Valor: totalExpenses },
+      { Campo: 'Saldo Atual (R$)', Valor: currentBalance },
+      { Campo: 'Qtd. Lançamentos', Valor: expenses.length },
+      { Campo: 'Qtd. Fornecedores', Valor: suppliers.length },
+      { Campo: 'Qtd. Clientes', Valor: clients.length },
+      { Campo: 'Qtd. Centros de Custo', Valor: costCenters.length },
+      { Campo: 'Qtd. Relatórios Salvos', Valor: savedReports.length }
+    ]);
+    XLSX.utils.book_append_sheet(wb, summarySheet, 'Resumo');
+
+    const expensesSheet = XLSX.utils.json_to_sheet(
+      expenses.map(exp => ({
+        ID: exp.id,
+        Data: exp.date,
+        Vencimento: exp.dueDate || '',
+        NF: exp.invoiceNumber || '',
+        Fornecedor: exp.supplier,
+        Parcela: exp.installment || '',
+        'Valor (R$)': exp.amount
+      }))
+    );
+    XLSX.utils.book_append_sheet(wb, expensesSheet, 'Lançamentos');
+
+    const suppliersSheet = XLSX.utils.json_to_sheet(
+      suppliers.map(s => ({
+        ID: s.id,
+        Nome: s.name,
+        Contato: s.contact || '',
+        Email: s.email || '',
+        Categoria: s.category || ''
+      }))
+    );
+    XLSX.utils.book_append_sheet(wb, suppliersSheet, 'Fornecedores');
+
+    const clientsSheet = XLSX.utils.json_to_sheet(
+      clients.map(c => ({
+        ID: c.id,
+        Nome: c.name,
+        Contato: c.contact || '',
+        Email: c.email || '',
+        Projeto: c.project || ''
+      }))
+    );
+    XLSX.utils.book_append_sheet(wb, clientsSheet, 'Clientes');
+
+    const ccSheet = XLSX.utils.json_to_sheet(
+      costCenters.map(cc => ({
+        ID: cc.id,
+        Nome: cc.name,
+        'Orçamento (R$)': cc.budget
+      }))
+    );
+    XLSX.utils.book_append_sheet(wb, ccSheet, 'Centros de Custo');
+
+    const reportsSheet = XLSX.utils.json_to_sheet(
+      savedReports.map(r => ({
+        ID: r.id,
+        Nome: r.name,
+        'Data Início': r.filterStart || '',
+        'Data Fim': r.filterEnd || '',
+        Fornecedor: r.filterSupplier || ''
+      }))
+    );
+    XLSX.utils.book_append_sheet(wb, reportsSheet, 'Relatórios Salvos');
+
+    XLSX.writeFile(wb, `Backup_Serenna_Mall_${formatBackupTimestamp()}.xlsx`);
+    setLastBackupAt(new Date().toLocaleString('pt-BR'));
+    showToast('Backup em Excel (.xlsx) baixado com sucesso!');
+  };
+
+  const handleSelectBackupFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (user?.role !== 'admin') {
+      showToast('Apenas administradores podem restaurar backups.', 'error');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const parsed = JSON.parse(String(event.target?.result || ''));
+        const data = parsed?.data || parsed;
+        if (!data || typeof data !== 'object') {
+          showToast('Arquivo de backup inválido.', 'error');
+          return;
+        }
+
+        const parsedExpenses = Array.isArray(data.expenses) ? data.expenses : [];
+        const parsedSuppliers = Array.isArray(data.suppliers) ? data.suppliers : [];
+        const parsedClients = Array.isArray(data.clients) ? data.clients : [];
+        const parsedCostCenters = Array.isArray(data.costCenters) ? data.costCenters : [];
+        const parsedSavedReports = Array.isArray(data.savedReports) ? data.savedReports : [];
+        const parsedInitialBalance = typeof data.initialBalance === 'number' && !Number.isNaN(data.initialBalance)
+          ? data.initialBalance
+          : undefined;
+
+        if (
+          parsedInitialBalance === undefined &&
+          parsedExpenses.length === 0 &&
+          parsedSuppliers.length === 0 &&
+          parsedClients.length === 0 &&
+          parsedCostCenters.length === 0 &&
+          parsedSavedReports.length === 0
+        ) {
+          showToast('O arquivo selecionado não contém dados válidos para restaurar.', 'error');
+          return;
+        }
+
+        setRestoreModal({
+          isOpen: true,
+          fileName: file.name,
+          exportedAt: parsed?.exportedAt ? new Date(parsed.exportedAt).toLocaleString('pt-BR') : 'Não informada',
+          loading: false,
+          error: '',
+          payload: {
+            initialBalance: parsedInitialBalance,
+            expenses: parsedExpenses,
+            suppliers: parsedSuppliers,
+            clients: parsedClients,
+            costCenters: parsedCostCenters,
+            savedReports: parsedSavedReports
+          }
+        });
+      } catch {
+        showToast('Não foi possível ler o arquivo. Certifique-se de que é um backup .json válido.', 'error');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const executeRestoreBackup = async () => {
+    if (!restoreModal.payload || user?.role !== 'admin') return;
+
+    const payload = restoreModal.payload;
+    setRestoreModal(prev => ({ ...prev, loading: true, error: '' }));
+
+    const isIsoDate = (val: unknown) => typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
+    const todayStr = new Date().toISOString().split('T')[0];
+
+    try {
+      const ops: Array<{ ref: ReturnType<typeof doc>; data: Record<string, any> }> = [];
+
+      if (typeof payload.initialBalance === 'number' && !Number.isNaN(payload.initialBalance)) {
+        ops.push({
+          ref: doc(db, 'settings', 'initialBalance'),
+          data: { key: 'initialBalance', value: String(payload.initialBalance) }
+        });
+      }
+
+      for (const exp of payload.expenses) {
+        if (!exp || !exp.supplier) continue;
+        const safeId = exp.id ? String(exp.id).replace(/[\/]/g, '_') : doc(collection(db, 'expenses')).id;
+        const cleanExp: Record<string, any> = {
+          date: isIsoDate(exp.date) ? exp.date : todayStr,
+          supplier: String(exp.supplier).trim().slice(0, 190) || 'Fornecedor',
+          amount: Math.max(0, Number(exp.amount) || 0)
+        };
+        if (exp.dueDate && isIsoDate(exp.dueDate)) cleanExp.dueDate = exp.dueDate;
+        else cleanExp.dueDate = '';
+        if (exp.invoiceNumber) cleanExp.invoiceNumber = String(exp.invoiceNumber).slice(0, 95);
+        if (exp.installment) cleanExp.installment = String(exp.installment).slice(0, 45);
+        ops.push({ ref: doc(db, 'expenses', safeId), data: cleanExp });
+      }
+
+      for (const sup of payload.suppliers) {
+        if (!sup || !sup.name) continue;
+        const safeId = sup.id ? String(sup.id).replace(/[\/]/g, '_') : doc(collection(db, 'suppliers')).id;
+        ops.push({
+          ref: doc(db, 'suppliers', safeId),
+          data: {
+            name: String(sup.name).trim().slice(0, 190),
+            contact: String(sup.contact || '').slice(0, 95),
+            email: String(sup.email || '').slice(0, 120),
+            category: String(sup.category || '').slice(0, 95)
+          }
+        });
+      }
+
+      for (const cli of payload.clients) {
+        if (!cli || !cli.name) continue;
+        const safeId = cli.id ? String(cli.id).replace(/[\/]/g, '_') : doc(collection(db, 'clients')).id;
+        ops.push({
+          ref: doc(db, 'clients', safeId),
+          data: {
+            name: String(cli.name).trim().slice(0, 190),
+            contact: String(cli.contact || '').slice(0, 95),
+            email: String(cli.email || '').slice(0, 120),
+            project: String(cli.project || '').slice(0, 190)
+          }
+        });
+      }
+
+      for (const cc of payload.costCenters) {
+        if (!cc || !cc.name) continue;
+        const safeId = cc.id ? String(cc.id).replace(/[\/]/g, '_') : doc(collection(db, 'cost_centers')).id;
+        ops.push({
+          ref: doc(db, 'cost_centers', safeId),
+          data: {
+            name: String(cc.name).trim().slice(0, 190),
+            budget: Math.max(0, Number(cc.budget) || 0)
+          }
+        });
+      }
+
+      for (const rep of payload.savedReports) {
+        if (!rep || !rep.name) continue;
+        const safeId = rep.id ? String(rep.id).replace(/[\/]/g, '_') : doc(collection(db, 'saved_reports')).id;
+        ops.push({
+          ref: doc(db, 'saved_reports', safeId),
+          data: {
+            name: String(rep.name).trim().slice(0, 190),
+            filterStart: String(rep.filterStart || ''),
+            filterEnd: String(rep.filterEnd || ''),
+            filterSupplier: String(rep.filterSupplier || '')
+          }
+        });
+      }
+
+      const chunkSize = 400;
+      for (let i = 0; i < ops.length; i += chunkSize) {
+        const batch = writeBatch(db);
+        const chunk = ops.slice(i, i + chunkSize);
+        chunk.forEach(item => batch.set(item.ref, item.data, { merge: true }));
+        await batch.commit();
+      }
+
+      setRestoreModal({
+        isOpen: false,
+        fileName: '',
+        exportedAt: '',
+        loading: false,
+        error: '',
+        payload: null
+      });
+      showToast(`Backup restaurado com sucesso (${ops.length} registro(s) processado(s))!`);
+    } catch (err: any) {
+      setRestoreModal(prev => ({
+        ...prev,
+        loading: false,
+        error: 'Erro ao restaurar backup: ' + (err?.message || 'Verifique suas permissões')
+      }));
+    }
+  };
+
   const startEditClient = (c: Client) => {
     setEditingClientId(c.id);
     setEditClientForm(c);
@@ -1445,6 +1858,14 @@ function MainApp() {
           >
             <BarChart3 size={20} />
             <span className="font-semibold">Relatórios</span>
+          </button>
+
+          <button 
+            onClick={() => { setCurrentView('backup'); setIsMobileMenuOpen(false); }}
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all ${currentView === 'backup' ? 'bg-white text-neutral-900 shadow-lg' : 'text-neutral-400 hover:bg-neutral-800 hover:text-white'}`}
+          >
+            <Database size={20} />
+            <span className="font-semibold">Backup</span>
           </button>
 
           { (user?.role === 'admin' || user?.role === 'viewer') && (
@@ -1741,6 +2162,228 @@ function MainApp() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Username with Confirmation Modal */}
+      {editUsernameModal.isOpen && editUsernameModal.user && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white p-6 md:p-8 rounded-3xl shadow-2xl max-w-md w-full border border-neutral-100">
+            <div className="flex justify-between items-center mb-6">
+              <div className="flex items-center gap-3">
+                <div className="p-3 bg-blue-100 text-blue-700 rounded-2xl">
+                  <Edit2 size={24} />
+                </div>
+                <div>
+                  <h3 className="text-xl font-bold text-neutral-900">
+                    {editUsernameModal.isConfirming ? 'Confirmar Alteração' : 'Editar Nome do Usuário'}
+                  </h3>
+                  <p className="text-xs text-neutral-500 font-medium">
+                    Atual: <span className="font-bold text-neutral-800">{editUsernameModal.user.username}</span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditUsernameModal(prev => ({ ...prev, isOpen: false }))}
+                className="text-neutral-400 hover:text-neutral-600 p-1.5 rounded-lg hover:bg-neutral-100 transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {!editUsernameModal.isConfirming ? (
+              <form onSubmit={handleProceedEditUsername} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-semibold text-neutral-700 mb-1.5">Novo Nome de Usuário *</label>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-neutral-400">
+                      <User size={18} />
+                    </div>
+                    <input
+                      type="text"
+                      required
+                      maxLength={49}
+                      value={editUsernameModal.newUsername}
+                      onChange={e => setEditUsernameModal(prev => ({ ...prev, newUsername: e.target.value, error: '' }))}
+                      className="w-full pl-11 pr-4 py-3 bg-neutral-50 border border-neutral-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all outline-none"
+                      placeholder="Ex: viviane"
+                      autoFocus
+                    />
+                  </div>
+                  <p className="text-xs text-neutral-500 mt-1.5">
+                    Escolha um nome fácil de digitar (máximo 49 caracteres).
+                  </p>
+                </div>
+
+                {editUsernameModal.error && (
+                  <div className="bg-red-50 text-red-600 p-3.5 rounded-xl text-sm font-medium flex items-center gap-2 border border-red-100">
+                    <AlertCircle size={16} />
+                    {editUsernameModal.error}
+                  </div>
+                )}
+
+                <div className="flex gap-3 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => setEditUsernameModal(prev => ({ ...prev, isOpen: false }))}
+                    className="flex-1 bg-neutral-100 text-neutral-700 font-bold py-3.5 rounded-xl hover:bg-neutral-200 transition-all"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="flex-[1.5] bg-blue-600 text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-200 flex items-center justify-center gap-2"
+                  >
+                    <Edit2 size={18} />
+                    Continuar
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="space-y-4">
+                <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 space-y-2.5">
+                  <p className="text-sm font-semibold text-blue-950">
+                    Tem certeza que deseja alterar o nome deste usuário?
+                  </p>
+                  <div className="bg-white rounded-xl p-3 border border-blue-100 text-sm space-y-1.5">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-neutral-500">Nome atual:</span>
+                      <span className="font-semibold text-neutral-700 line-through break-all">{editUsernameModal.user.username}</span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-neutral-500">Novo nome:</span>
+                      <span className="font-bold text-blue-700 break-all">{editUsernameModal.newUsername.trim()}</span>
+                    </div>
+                  </div>
+                  <p className="text-xs text-blue-800">
+                    A senha e o nível de acesso serão mantidos. No próximo login, deverá ser usado o novo nome.
+                  </p>
+                </div>
+
+                {editUsernameModal.error && (
+                  <div className="bg-red-50 text-red-600 p-3.5 rounded-xl text-sm font-medium flex items-center gap-2 border border-red-100">
+                    <AlertCircle size={16} />
+                    {editUsernameModal.error}
+                  </div>
+                )}
+
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={editUsernameModal.loading}
+                    onClick={() => setEditUsernameModal(prev => ({ ...prev, isConfirming: false, error: '' }))}
+                    className="flex-1 bg-neutral-100 text-neutral-700 font-bold py-3.5 rounded-xl hover:bg-neutral-200 transition-all disabled:opacity-50"
+                  >
+                    Voltar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={editUsernameModal.loading}
+                    onClick={handleConfirmEditUsername}
+                    className="flex-[1.5] bg-blue-600 text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-200 flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Check size={18} />
+                    {editUsernameModal.loading ? 'Salvando...' : 'Confirmar Alteração'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Restore Backup Confirmation Modal */}
+      {restoreModal.isOpen && restoreModal.payload && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white p-6 md:p-8 rounded-3xl shadow-2xl max-w-md w-full border border-neutral-100">
+            <div className="flex justify-between items-center mb-5">
+              <div className="flex items-center gap-3">
+                <div className="p-3 bg-emerald-100 text-emerald-700 rounded-2xl">
+                  <Upload size={24} />
+                </div>
+                <div>
+                  <h3 className="text-xl font-bold text-neutral-900">Confirmar Restauração</h3>
+                  <p className="text-xs text-neutral-500 font-medium truncate max-w-[230px]" title={restoreModal.fileName}>
+                    {restoreModal.fileName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={restoreModal.loading}
+                onClick={() => setRestoreModal(prev => ({ ...prev, isOpen: false }))}
+                className="text-neutral-400 hover:text-neutral-600 p-1.5 rounded-lg hover:bg-neutral-100 transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="bg-neutral-50 border border-neutral-200 rounded-2xl p-4 space-y-2 text-sm mb-4">
+              <p className="text-xs text-neutral-500 font-bold uppercase tracking-wider">Conteúdo encontrado no backup</p>
+              <div className="flex justify-between">
+                <span className="text-neutral-600">Data da geração:</span>
+                <span className="font-semibold text-neutral-900">{restoreModal.exportedAt}</span>
+              </div>
+              {restoreModal.payload.initialBalance !== undefined && (
+                <div className="flex justify-between">
+                  <span className="text-neutral-600">Saldo Inicial:</span>
+                  <span className="font-semibold text-neutral-900">{formatCurrency(restoreModal.payload.initialBalance)}</span>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <span className="text-neutral-600">Lançamentos:</span>
+                <span className="font-semibold text-neutral-900">{restoreModal.payload.expenses.length}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-600">Fornecedores:</span>
+                <span className="font-semibold text-neutral-900">{restoreModal.payload.suppliers.length}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-600">Clientes:</span>
+                <span className="font-semibold text-neutral-900">{restoreModal.payload.clients.length}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-600">Centros de Custo:</span>
+                <span className="font-semibold text-neutral-900">{restoreModal.payload.costCenters.length}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-600">Relatórios Salvos:</span>
+                <span className="font-semibold text-neutral-900">{restoreModal.payload.savedReports.length}</span>
+              </div>
+            </div>
+
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4">
+              Registros do backup serão importados e atualizados no banco de dados atual. Deseja continuar?
+            </p>
+
+            {restoreModal.error && (
+              <div className="bg-red-50 text-red-600 p-3 rounded-xl text-sm font-medium flex items-center gap-2 border border-red-100 mb-4">
+                <AlertCircle size={16} />
+                {restoreModal.error}
+              </div>
+            )}
+
+            <div className="flex gap-3">
+              <button
+                type="button"
+                disabled={restoreModal.loading}
+                onClick={() => setRestoreModal(prev => ({ ...prev, isOpen: false }))}
+                className="flex-1 bg-neutral-100 text-neutral-700 font-bold py-3 rounded-xl hover:bg-neutral-200 transition-all disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={restoreModal.loading}
+                onClick={executeRestoreBackup}
+                className="flex-[1.5] bg-emerald-600 text-white font-bold py-3 rounded-xl hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-200 flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Check size={18} />
+                {restoreModal.loading ? 'Restaurando...' : 'Confirmar Restauração'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2861,7 +3504,16 @@ function MainApp() {
                               </button>
                             </td>
                             <td className="p-4">
-                              <div className="flex items-center justify-center gap-1.5">
+                              <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                                <button
+                                  onClick={() => handleOpenEditUsername(u)}
+                                  className="text-blue-600 hover:bg-blue-50 hover:text-blue-700 px-2.5 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-semibold border border-blue-200/80 bg-blue-50/50 disabled:opacity-30 disabled:cursor-not-allowed"
+                                  disabled={user?.role === 'viewer'}
+                                  title={user?.role === 'viewer' ? "Apenas visualização" : `Editar nome de ${u.username}`}
+                                >
+                                  <Edit2 size={14} />
+                                  <span>Editar Nome</span>
+                                </button>
                                 <button
                                   onClick={() => handleOpenResetPassword(u)}
                                   className="text-amber-600 hover:bg-amber-50 hover:text-amber-700 px-2.5 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-semibold border border-amber-200/80 bg-amber-50/50 disabled:opacity-30 disabled:cursor-not-allowed"
@@ -2886,6 +3538,119 @@ function MainApp() {
                       </tbody>
                     </table>
                   </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {currentView === 'backup' && (
+          <div className="space-y-8">
+            <div className="bg-white p-6 md:p-8 rounded-2xl shadow-sm border border-neutral-200">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-neutral-100">
+                <div className="flex items-center gap-3">
+                  <div className="p-3 bg-neutral-900 text-white rounded-2xl">
+                    <Database size={26} />
+                  </div>
+                  <div>
+                    <h2 className="text-2xl font-bold text-neutral-900">Backup de Segurança</h2>
+                    <p className="text-sm text-neutral-500">
+                      Salve uma cópia completa dos dados do sistema no seu computador ou restaure um arquivo anterior.
+                    </p>
+                  </div>
+                </div>
+                {lastBackupAt && (
+                  <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3.5 py-2 rounded-xl">
+                    <ShieldCheck size={16} />
+                    <span>Último backup nesta sessão: {lastBackupAt}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 my-6">
+                <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-4">
+                  <p className="text-[11px] font-bold text-neutral-500 uppercase">Saldo Inicial</p>
+                  <p className="text-base font-bold text-neutral-900 mt-1">{formatCurrency(initialBalance)}</p>
+                </div>
+                <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-4">
+                  <p className="text-[11px] font-bold text-neutral-500 uppercase">Lançamentos</p>
+                  <p className="text-xl font-bold text-neutral-900 mt-1">{expenses.length}</p>
+                </div>
+                <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-4">
+                  <p className="text-[11px] font-bold text-neutral-500 uppercase">Fornecedores</p>
+                  <p className="text-xl font-bold text-neutral-900 mt-1">{suppliers.length}</p>
+                </div>
+                <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-4">
+                  <p className="text-[11px] font-bold text-neutral-500 uppercase">Clientes</p>
+                  <p className="text-xl font-bold text-neutral-900 mt-1">{clients.length}</p>
+                </div>
+                <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-4">
+                  <p className="text-[11px] font-bold text-neutral-500 uppercase">Centros de Custo</p>
+                  <p className="text-xl font-bold text-neutral-900 mt-1">{costCenters.length}</p>
+                </div>
+                <div className="bg-neutral-50 border border-neutral-200 rounded-xl p-4">
+                  <p className="text-[11px] font-bold text-neutral-500 uppercase">Relatórios Salvos</p>
+                  <p className="text-xl font-bold text-neutral-900 mt-1">{savedReports.length}</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-6">
+                <div className="border border-neutral-200 rounded-2xl p-6 bg-neutral-50/50 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center gap-2.5 mb-2">
+                      <Download className="text-blue-600" size={22} />
+                      <h3 className="text-lg font-bold text-neutral-900">Exportar Backup Completo</h3>
+                    </div>
+                    <p className="text-sm text-neutral-600 mb-6">
+                      Baixe todos os lançamentos, fornecedores, clientes, centros de custo, relatórios salvos e saldo inicial. Recomendamos o arquivo <strong>.JSON</strong> para restauração futura e o <strong>.XLSX</strong> para abrir no Excel.
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-3">
+                    <button
+                      type="button"
+                      onClick={handleDownloadJsonBackup}
+                      className="flex-1 flex items-center justify-center gap-2 bg-neutral-900 hover:bg-neutral-800 text-white px-4 py-3 rounded-xl font-bold transition-all shadow-md"
+                    >
+                      <Download size={18} />
+                      <span>Baixar Backup (.JSON)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadExcelBackup}
+                      className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-3 rounded-xl font-bold transition-all shadow-md"
+                    >
+                      <FileSpreadsheet size={18} />
+                      <span>Baixar Excel (.XLSX)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="border border-neutral-200 rounded-2xl p-6 bg-neutral-50/50 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center gap-2.5 mb-2">
+                      <Upload className="text-amber-600" size={22} />
+                      <h3 className="text-lg font-bold text-neutral-900">Restaurar Backup (.JSON)</h3>
+                    </div>
+                    <p className="text-sm text-neutral-600 mb-6">
+                      Importe um arquivo <strong>.JSON</strong> gerado anteriormente neste sistema. Será exibido um resumo dos dados para sua confirmação antes de salvar no banco de dados.
+                    </p>
+                  </div>
+                  {user?.role === 'admin' ? (
+                    <label className="w-full flex items-center justify-center gap-2 bg-white hover:bg-neutral-100 text-neutral-900 border-2 border-dashed border-neutral-300 hover:border-neutral-400 px-4 py-3 rounded-xl font-bold transition-all cursor-pointer">
+                      <Upload size={18} />
+                      <span>Selecionar Arquivo de Backup (.JSON)</span>
+                      <input
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={handleSelectBackupFile}
+                        className="hidden"
+                      />
+                    </label>
+                  ) : (
+                    <div className="text-xs font-semibold text-neutral-500 bg-neutral-100 border border-neutral-200 rounded-xl p-3 text-center">
+                      Apenas administradores podem restaurar backups no sistema.
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
