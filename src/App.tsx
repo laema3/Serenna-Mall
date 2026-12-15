@@ -30,7 +30,10 @@ import {
   Save,
   Play,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  Key,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { 
   AreaChart, 
@@ -44,6 +47,99 @@ import {
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { 
+  onSnapshot, 
+  collection, 
+  doc, 
+  setDoc, 
+  updateDoc, 
+  deleteDoc, 
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  query,
+  where,
+  addDoc,
+  writeBatch
+} from 'firebase/firestore';
+import { 
+  onAuthStateChanged, 
+  signInWithEmailAndPassword, 
+  signOut,
+  signInWithPopup,
+  GoogleAuthProvider
+} from 'firebase/auth';
+import { db, auth } from './firebase';
+
+// Startup Firestore connection validation
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+testConnection();
+
+// Error Handling Spec for Firestore Permissions
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  let errorMessage = error instanceof Error ? error.message : String(error);
+
+  if (errorMessage.includes('Missing or insufficient permissions')) {
+    errorMessage = 'Permissão insuficiente para realizar esta operação. Verifique se você tem autorização.';
+  } else if (errorMessage.includes('Quota exceeded')) {
+    errorMessage = 'Cota do banco de dados excedida. Por favor, tente novamente amanhã.';
+  } else if (errorMessage.includes('No document to update')) {
+    errorMessage = 'O documento que você está tentando editar não foi encontrado no servidor. Recarregue a página.';
+  }
+
+  const errInfo: FirestoreErrorInfo = {
+    error: errorMessage,
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo: auth.currentUser?.providerData?.map(provider => ({
+        providerId: provider.providerId,
+        email: provider.email,
+      })) || []
+    },
+    operationType,
+    path
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
 
 // Error Boundary Component
 class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean, error: any }> {
@@ -154,7 +250,6 @@ export default function App() {
 
 function MainApp() {
   const [user, setUser] = useState<AppUser | null>(null);
-  const [authToken, setAuthToken] = useState<string | null>(null);
   const [loginForm, setLoginForm] = useState({ username: '', password: '' });
   const [loginError, setLoginError] = useState('');
   const [isRegistering, setIsRegistering] = useState(false);
@@ -164,7 +259,8 @@ function MainApp() {
   const [isEditingBalance, setIsEditingBalance] = useState(false);
   const [tempBalance, setTempBalance] = useState(initialBalance.toString());
   const [balancePassword, setBalancePassword] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isAuthReady, setIsAuthReady] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   const [expenses, setExpenses] = useState<Expense[]>([]);
@@ -231,74 +327,224 @@ function MainApp() {
     }, 3500);
   };
 
-  const apiFetch = async (url: string, options: RequestInit = {}, tokenOverride?: string | null) => {
-    const token = tokenOverride !== undefined ? tokenOverride : authToken;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(options.headers as Record<string, string> | undefined),
+  // Firebase Auth Listener
+  useEffect(() => {
+    let unsubUserDoc: (() => void) | null = null;
+
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (unsubUserDoc) {
+        unsubUserDoc();
+        unsubUserDoc = null;
+      }
+
+      if (firebaseUser) {
+        unsubUserDoc = onSnapshot(doc(db, 'users', firebaseUser.uid), async (snapshot) => {
+          if (snapshot.exists()) {
+            const userData = snapshot.data();
+            const username = userData.username || firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
+            let role = userData.role || 'standard';
+
+            const lowerUsername = username.toLowerCase();
+            const lowerEmail = firebaseUser.email?.toLowerCase() || '';
+            const userId = firebaseUser.uid;
+
+            if (
+              lowerUsername.includes('sérgio') ||
+              lowerUsername.includes('sergio') ||
+              lowerUsername.includes('semarg') ||
+              lowerUsername.includes('hwlnld') ||
+              userId === 'hwlnldnofweyg3zillhp' ||
+              lowerEmail.includes('semarg')
+            ) {
+              role = 'viewer';
+            }
+
+            if (lowerEmail === 'camillasites@gmail.com') {
+              role = 'admin';
+            }
+
+            setUser({
+              id: firebaseUser.uid,
+              username,
+              role: role as 'admin' | 'standard' | 'viewer'
+            });
+            setIsAuthReady(true);
+          } else {
+            if (firebaseUser.email?.endsWith('@serenna.mall')) {
+              const docId = firebaseUser.email.split('@')[0];
+              try {
+                const oldDoc = await getDoc(doc(db, 'users', docId));
+                if (oldDoc.exists()) {
+                  const userData = oldDoc.data();
+                  await setDoc(doc(db, 'users', firebaseUser.uid), {
+                    ...userData,
+                    id: firebaseUser.uid
+                  });
+                  try {
+                    await deleteDoc(doc(db, 'users', docId));
+                  } catch (e) {
+                    console.warn('Could not delete old user doc', e);
+                  }
+                  return;
+                }
+              } catch (err) {
+                console.error('Migration error:', err);
+              }
+            }
+
+            const newUser: AppUser = {
+              id: firebaseUser.uid,
+              username: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User',
+              role: firebaseUser.email === 'camillasites@gmail.com' ? 'admin' : 'standard'
+            };
+
+            const lowerUsername = newUser.username.toLowerCase();
+            if (lowerUsername === 'sérgio' || lowerUsername === 'sergio' || lowerUsername === 'semarg') {
+              newUser.role = 'viewer';
+            }
+
+            try {
+              await setDoc(doc(db, 'users', firebaseUser.uid), {
+                username: newUser.username,
+                role: newUser.role
+              });
+              setUser(newUser);
+            } catch (err) {
+              console.error('Error creating new user doc:', err);
+              setUser(newUser);
+            }
+            setIsAuthReady(true);
+          }
+        }, (err) => {
+          console.error('User doc listener error:', err);
+          setIsAuthReady(true);
+        });
+      } else {
+        setUser(null);
+        setIsAuthReady(true);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (unsubUserDoc) unsubUserDoc();
     };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-    const response = await fetch(url, { ...options, headers });
-    const data = await response.json().catch(() => ({}));
-    if (response.status === 401 && token) {
-      setUser(null);
-      setAuthToken(null);
-      setLoginError('Sessão expirada. Faça login novamente.');
-      throw new Error(data.message || 'Sessão expirada.');
-    }
-    if (!response.ok) {
-      throw new Error(data.message || 'Erro na operação.');
-    }
-    return data;
-  };
+  }, []);
 
-  const fetchAllData = async (tokenOverride?: string | null, activeUserOverride?: AppUser | null) => {
-    const token = tokenOverride !== undefined ? tokenOverride : authToken;
-    const activeUser = activeUserOverride !== undefined ? activeUserOverride : user;
-    if (!token || !activeUser) return;
-
-    const data = await apiFetch('/api/data', { method: 'GET' }, token);
-    setInitialBalance(typeof data.initialBalance === 'number' ? data.initialBalance : parseFloat(data.initialBalance) || 0);
-    setExpenses(Array.isArray(data.expenses) ? data.expenses : []);
-    setSuppliers(Array.isArray(data.suppliers) ? data.suppliers : []);
-    setClients(Array.isArray(data.clients) ? data.clients : []);
-    setCostCenters(Array.isArray(data.costCenters) ? data.costCenters : []);
-    setSavedReports(Array.isArray(data.savedReports) ? data.savedReports : []);
-
-    if (activeUser.role === 'admin' || activeUser.role === 'viewer') {
-      const usersList = await apiFetch('/api/users', { method: 'GET' }, token);
-      setAllUsers(Array.isArray(usersList) ? usersList : []);
-    } else {
-      setAllUsers([]);
+  // Firestore Data Listeners
+  useEffect(() => {
+    if (!isAuthReady || !user) {
+      if (isAuthReady && !user) setIsLoading(false);
+      return;
     }
-  };
+
+    const unsubSettings = onSnapshot(doc(db, 'settings', 'initialBalance'), (snapshot: any) => {
+      if (snapshot.exists()) {
+        const data = snapshot.data();
+        const val = data?.value;
+        setInitialBalance(typeof val === 'number' ? val : parseFloat(val) || 0);
+      } else if (user?.role === 'admin') {
+        setDoc(snapshot.ref, { key: 'initialBalance', value: '10000000' }).catch(e => console.warn('Could not set initial balance', e));
+      }
+    }, (err) => handleFirestoreError(err, OperationType.GET, 'settings/initialBalance'));
+
+    const unsubExpenses = onSnapshot(collection(db, 'expenses'), (snapshot) => {
+      const exps = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Expense));
+      setExpenses(exps);
+      setIsLoading(false);
+    }, (err) => handleFirestoreError(err, OperationType.LIST, 'expenses'));
+
+    const unsubSuppliers = onSnapshot(collection(db, 'suppliers'), (snapshot) => {
+      const supps = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Supplier));
+      setSuppliers(supps);
+    }, (err) => handleFirestoreError(err, OperationType.LIST, 'suppliers'));
+
+    const unsubClients = onSnapshot(collection(db, 'clients'), (snapshot) => {
+      const cls = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Client));
+      setClients(cls);
+    }, (err) => handleFirestoreError(err, OperationType.LIST, 'clients'));
+
+    const unsubCostCenters = onSnapshot(collection(db, 'cost_centers'), (snapshot) => {
+      const ccs = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as CostCenter));
+      setCostCenters(ccs);
+    }, (err) => handleFirestoreError(err, OperationType.LIST, 'cost_centers'));
+
+    const unsubReports = onSnapshot(collection(db, 'saved_reports'), (snapshot) => {
+      const reports = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as SavedReport));
+      setSavedReports(reports);
+    }, (err) => handleFirestoreError(err, OperationType.LIST, 'saved_reports'));
+
+    let unsubAllUsers: (() => void) | null = null;
+    if (user.role === 'admin' || user.role === 'viewer') {
+      unsubAllUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
+        const users = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as AppUser));
+        setAllUsers(users);
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
+    }
+
+    return () => {
+      unsubSettings();
+      unsubExpenses();
+      unsubSuppliers();
+      unsubClients();
+      unsubCostCenters();
+      unsubReports();
+      if (unsubAllUsers) unsubAllUsers();
+    };
+  }, [isAuthReady, user]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
-    setIsLoading(true);
     try {
-      const data = await apiFetch(
-        '/api/login',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            username: loginForm.username.trim(),
-            password: loginForm.password,
-          }),
-        },
-        null
-      );
-      setAuthToken(data.token);
-      setUser(data.user);
-      setLoginForm({ username: '', password: '' });
-      await fetchAllData(data.token, data.user);
-    } catch (err: any) {
-      setLoginError(err?.message || 'Usuário ou senha inválidos');
-    } finally {
-      setIsLoading(false);
+      const q = query(collection(db, 'users'), where('username', '==', loginForm.username.trim()));
+      const querySnapshot = await getDocs(q);
+
+      if (querySnapshot.empty) {
+        setLoginError('Usuário não encontrado');
+        return;
+      }
+
+      const userDoc = querySnapshot.docs.find(doc => doc.data().password === loginForm.password);
+
+      if (!userDoc) {
+        setLoginError('Senha incorreta');
+        return;
+      }
+
+      const dummyEmail = `${userDoc.id}@serenna.mall`;
+
+      try {
+        await signInWithEmailAndPassword(auth, dummyEmail, loginForm.password);
+      } catch (authErr: any) {
+        if (authErr.code === 'auth/user-not-found' || authErr.code === 'auth/invalid-credential') {
+          try {
+            const { createUserWithEmailAndPassword } = await import('firebase/auth');
+            await createUserWithEmailAndPassword(auth, dummyEmail, loginForm.password);
+          } catch (createErr: any) {
+            setLoginError('Erro ao criar conta de acesso: ' + createErr.message);
+          }
+        } else {
+          setLoginError('Erro na autenticação: ' + authErr.message);
+        }
+      }
+    } catch (err) {
+      console.error('Login error:', err);
+      setLoginError('Erro ao conectar com o banco de dados. Tente entrar com Google.');
+    }
+  };
+
+  const handleGoogleLogin = async () => {
+    setLoginError('');
+    try {
+      const provider = new GoogleAuthProvider();
+      await signInWithPopup(auth, provider);
+    } catch (error: any) {
+      if (error.code === 'auth/unauthorized-domain') {
+        setLoginError('Erro: Domínio não autorizado no Firebase. Adicione este domínio em Authentication > Settings > Authorized domains no Console do Firebase.');
+      } else {
+        setLoginError('Erro ao entrar com Google: ' + error.message);
+      }
     }
   };
 
@@ -311,42 +557,51 @@ function MainApp() {
       return;
     }
 
-    setIsLoading(true);
     try {
-      const data = await apiFetch(
-        '/api/register',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            username: loginForm.username.trim(),
-            password: loginForm.password,
-          }),
-        },
-        null
-      );
-      setAuthToken(data.token);
-      setUser(data.user);
+      const q = query(collection(db, 'users'), where('username', '==', loginForm.username.trim()));
+      const querySnapshot = await getDocs(q);
+      if (!querySnapshot.empty) {
+        setLoginError('Este nome de usuário já está em uso');
+        return;
+      }
+
+      const allUsersSnapshot = await getDocs(collection(db, 'users'));
+      let role = allUsersSnapshot.empty ? 'admin' : 'standard';
+
+      const lowerUsername = loginForm.username.trim().toLowerCase();
+      if (lowerUsername === 'sérgio' || lowerUsername === 'sergio' || lowerUsername === 'semarg') {
+        role = 'viewer';
+      }
+
+      const dummyEmail = `${loginForm.username.trim()}@serenna.mall`;
+      const { createUserWithEmailAndPassword } = await import('firebase/auth');
+      const userCredential = await createUserWithEmailAndPassword(auth, dummyEmail, loginForm.password);
+
+      await setDoc(doc(db, 'users', userCredential.user.uid), {
+        username: loginForm.username.trim(),
+        password: loginForm.password,
+        role: role
+      });
+
       setIsRegistering(false);
-      setLoginForm({ username: '', password: '' });
-      await fetchAllData(data.token, data.user);
       showToast('Conta criada com sucesso! Você já está logado.');
     } catch (err: any) {
-      setLoginError(err?.message || 'Erro ao criar conta');
-    } finally {
-      setIsLoading(false);
+      console.error('Registration error:', err);
+      let message = 'Erro ao criar conta: ' + err.message;
+      if (err.code === 'auth/email-already-in-use') {
+        message = 'Este nome de usuário já está em uso. Tente outro ou faça login.';
+      } else if (err.code === 'auth/weak-password') {
+        message = 'A senha é muito fraca (mínimo 6 caracteres para o Firebase Auth).';
+      } else if (err.code === 'auth/invalid-email') {
+        message = 'Nome de usuário inválido.';
+      }
+      setLoginError(message);
     }
   };
 
-  const handleLogout = () => {
-    setAuthToken(null);
+  const handleLogout = async () => {
+    await signOut(auth);
     setUser(null);
-    setExpenses([]);
-    setSuppliers([]);
-    setClients([]);
-    setCostCenters([]);
-    setSavedReports([]);
-    setAllUsers([]);
-    setCurrentView('dashboard');
   };
 
   const exportToExcel = () => {
@@ -451,16 +706,29 @@ function MainApp() {
   // Delete Modal State
   const [deleteModal, setDeleteModal] = useState({ isOpen: false, id: '', type: 'expense' as 'expense' | 'supplier' | 'client' | 'costCenter' | 'savedReport' | 'user', error: '' });
   const [quickSupplierModal, setQuickSupplierModal] = useState({ isOpen: false, name: '', contact: '', email: '', category: '' });
+  const [resetPasswordModal, setResetPasswordModal] = useState<{
+    isOpen: boolean;
+    user: AppUser | null;
+    newPassword: string;
+    confirmPassword: string;
+    loading: boolean;
+    error: string;
+    showPassword: boolean;
+  }>({
+    isOpen: false,
+    user: null,
+    newPassword: '',
+    confirmPassword: '',
+    loading: false,
+    error: '',
+    showPassword: false
+  });
 
   const quickAddSupplier = async () => {
     try {
       const { isOpen, ...supplierData } = quickSupplierModal;
-      const res = await apiFetch('/api/suppliers', {
-        method: 'POST',
-        body: JSON.stringify(supplierData),
-      });
-      const newSupp = res.supplier as Supplier;
-      await fetchAllData();
+      const docRef = await addDoc(collection(db, 'suppliers'), supplierData);
+      const newSupp = { ...supplierData, id: docRef.id } as Supplier;
       if (editingId) {
         setEditForm({ ...editForm, supplier: newSupp.name });
       } else {
@@ -468,8 +736,8 @@ function MainApp() {
       }
       setQuickSupplierModal({ isOpen: false, name: '', contact: '', email: '', category: '' });
       showToast('Fornecedor cadastrado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao cadastrar fornecedor.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'suppliers');
     }
   };
 
@@ -549,23 +817,20 @@ function MainApp() {
     }
     const sanitizedBalance = tempBalance.replace(/\./g, '').replace(',', '.');
     const newBalance = parseFloat(sanitizedBalance);
-    
+
     if (isNaN(newBalance)) {
       showToast('Por favor, insira um valor válido.', 'error');
       return;
     }
 
     try {
-      await apiFetch('/api/balance', {
-        method: 'POST',
-        body: JSON.stringify({ initialBalance: newBalance }),
-      });
+      await setDoc(doc(db, 'settings', 'initialBalance'), { key: 'initialBalance', value: newBalance.toString() });
       setInitialBalance(newBalance);
       setIsEditingBalance(false);
       setBalancePassword('');
       showToast('Saldo inicial atualizado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao atualizar saldo inicial.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'settings/initialBalance');
     }
   };
 
@@ -584,11 +849,11 @@ function MainApp() {
     }
     const newExpenses = [];
     const count = newExpense.installments || 1;
-    
+
     for (let i = 0; i < count; i++) {
       const expDate = new Date(newExpense.date!);
       expDate.setMonth(expDate.getMonth() + i);
-      
+
       let expDueDate = newExpense.dueDate;
       if (newExpense.dueDate) {
         const dDate = new Date(newExpense.dueDate);
@@ -612,11 +877,13 @@ function MainApp() {
     }
 
     try {
-      await apiFetch('/api/expenses', {
-        method: 'POST',
-        body: JSON.stringify(newExpenses),
+      const batch = writeBatch(db);
+      newExpenses.forEach(exp => {
+        const docRef = doc(collection(db, 'expenses'));
+        batch.set(docRef, exp);
       });
-      await fetchAllData();
+      await batch.commit();
+
       setNewExpense({
         date: new Date().toISOString().split('T')[0],
         dueDate: '',
@@ -626,8 +893,8 @@ function MainApp() {
         installments: 1,
       });
       showToast('Lançamento adicionado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao adicionar lançamento.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'expenses');
     }
   };
 
@@ -652,7 +919,7 @@ function MainApp() {
   const saveEdit = async () => {
     const username = user?.username?.toLowerCase() || '';
     const isRestricted = username.includes('semarg') || username.includes('sergio') || username.includes('sérgio') || username.includes('hwlnld');
-    
+
     if (!editingId || user?.role === 'viewer' || isRestricted) {
       showToast(`BLOQUEIO DE SEGURANÇA: Seu usuário (${user?.username}) está em modo de APENAS VISUALIZAÇÃO.`, 'error');
       return;
@@ -662,16 +929,12 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await apiFetch(`/api/expenses/${editingId}`, {
-        method: 'PUT',
-        body: JSON.stringify(cleanData),
-      });
-      await fetchAllData();
+      await updateDoc(doc(db, 'expenses', editingId), cleanData);
       setEditingId(null);
       setEditForm({});
       showToast('Alterações salvas com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao salvar alterações.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `expenses/${editingId}`);
     }
   };
 
@@ -696,19 +959,18 @@ function MainApp() {
     }
 
     try {
-      const path = deleteModal.type === 'expense' ? 'expenses' : 
-                   deleteModal.type === 'supplier' ? 'suppliers' : 
+      const path = deleteModal.type === 'expense' ? 'expenses' :
+                   deleteModal.type === 'supplier' ? 'suppliers' :
                    deleteModal.type === 'client' ? 'clients' :
-                   deleteModal.type === 'costCenter' ? 'cost-centers' :
+                   deleteModal.type === 'costCenter' ? 'cost_centers' :
                    deleteModal.type === 'user' ? 'users' :
-                   'saved-reports';
-      
-      await apiFetch(`/api/${path}/${deleteModal.id}`, { method: 'DELETE' });
-      await fetchAllData();
+                   'saved_reports';
+
+      await deleteDoc(doc(db, path, deleteModal.id));
       setDeleteModal({ isOpen: false, id: '', type: 'expense', error: '' });
       showToast('Item excluído com sucesso!');
-    } catch (err: any) {
-      setDeleteModal({ ...deleteModal, error: err?.message || 'Erro ao excluir item.' });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `${deleteModal.type}/${deleteModal.id}`);
     }
   };
 
@@ -718,15 +980,11 @@ function MainApp() {
       return;
     }
     try {
-      await apiFetch('/api/cost-centers', {
-        method: 'POST',
-        body: JSON.stringify(newCostCenter),
-      });
-      await fetchAllData();
+      await addDoc(collection(db, 'cost_centers'), newCostCenter);
       setNewCostCenter({ name: '', budget: 0 });
       showToast('Centro de custo cadastrado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao cadastrar centro de custo.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'cost_centers');
     }
   };
 
@@ -758,16 +1016,12 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await apiFetch(`/api/cost-centers/${editingCostCenterId}`, {
-        method: 'PUT',
-        body: JSON.stringify(cleanData),
-      });
-      await fetchAllData();
+      await updateDoc(doc(db, 'cost_centers', editingCostCenterId), cleanData);
       setEditingCostCenterId(null);
       setEditCostCenterForm({});
       showToast('Centro de custo atualizado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao atualizar centro de custo.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `cost_centers/${editingCostCenterId}`);
     }
   };
 
@@ -783,15 +1037,11 @@ function MainApp() {
       filterSupplier
     };
     try {
-      await apiFetch('/api/saved-reports', {
-        method: 'POST',
-        body: JSON.stringify(reportData),
-      });
-      await fetchAllData();
+      await addDoc(collection(db, 'saved_reports'), reportData);
       setNewSavedReportName('');
       showToast('Modelo de relatório salvo com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao salvar relatório.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'saved_reports');
     }
   };
 
@@ -806,15 +1056,11 @@ function MainApp() {
       return;
     }
     try {
-      await apiFetch('/api/suppliers', {
-        method: 'POST',
-        body: JSON.stringify(newSupplier),
-      });
-      await fetchAllData();
+      await addDoc(collection(db, 'suppliers'), newSupplier);
       setNewSupplier({ name: '', contact: '', email: '', category: '' });
       showToast('Fornecedor cadastrado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao cadastrar fornecedor.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'suppliers');
     }
   };
 
@@ -846,16 +1092,12 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await apiFetch(`/api/suppliers/${editingSupplierId}`, {
-        method: 'PUT',
-        body: JSON.stringify(cleanData),
-      });
-      await fetchAllData();
+      await updateDoc(doc(db, 'suppliers', editingSupplierId), cleanData);
       setEditingSupplierId(null);
       setEditSupplierForm({});
       showToast('Fornecedor atualizado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao atualizar fornecedor.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `suppliers/${editingSupplierId}`);
     }
   };
 
@@ -865,15 +1107,11 @@ function MainApp() {
       return;
     }
     try {
-      await apiFetch('/api/clients', {
-        method: 'POST',
-        body: JSON.stringify(newClient),
-      });
-      await fetchAllData();
+      await addDoc(collection(db, 'clients'), newClient);
       setNewClient({ name: '', contact: '', email: '', project: '' });
       showToast('Cliente cadastrado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao cadastrar cliente.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'clients');
     }
   };
 
@@ -886,28 +1124,24 @@ function MainApp() {
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUserForm.username || !newUserForm.password || user?.role === 'viewer') return;
-    
-    const roleToSave = newUserForm.username.toLowerCase() === 'sérgio' || 
+
+    const roleToSave = newUserForm.username.toLowerCase() === 'sérgio' ||
                        newUserForm.username.toLowerCase() === 'sergio' ||
                        newUserForm.username.toLowerCase() === 'semarg'
-      ? 'viewer' 
+      ? 'viewer'
       : (newUserForm.role || 'standard');
 
     try {
-      await apiFetch('/api/users', {
-        method: 'POST',
-        body: JSON.stringify({
-          username: newUserForm.username,
-          password: newUserForm.password,
-          role: roleToSave
-        }),
+      await addDoc(collection(db, 'users'), {
+        username: newUserForm.username.trim(),
+        password: newUserForm.password,
+        role: roleToSave
       });
-      await fetchAllData();
       const createdName = newUserForm.username;
       setNewUserForm({ username: '', password: '', role: 'standard' });
       showToast(`Usuário ${createdName} cadastrado com sucesso!${roleToSave === 'viewer' ? ' (Apenas Visualização)' : ''}`);
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao cadastrar usuário.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'users');
     }
   };
 
@@ -915,13 +1149,58 @@ function MainApp() {
     if (u.id === user?.id || user?.role === 'viewer') return;
     const newRole = u.role === 'admin' ? 'standard' : u.role === 'standard' ? 'viewer' : 'admin';
     try {
-      await apiFetch(`/api/users/${u.id}/role`, {
-        method: 'PUT',
-        body: JSON.stringify({ role: newRole }),
+      await updateDoc(doc(db, 'users', u.id), { role: newRole });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${u.id}`);
+    }
+  };
+
+  const handleOpenResetPassword = (targetUser: AppUser) => {
+    setResetPasswordModal({
+      isOpen: true,
+      user: targetUser,
+      newPassword: '',
+      confirmPassword: '',
+      loading: false,
+      error: '',
+      showPassword: false
+    });
+  };
+
+  const handleSaveResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPasswordModal.user) return;
+    if (resetPasswordModal.newPassword.length < 4) {
+      setResetPasswordModal(prev => ({ ...prev, error: 'A nova senha deve ter no mínimo 4 caracteres' }));
+      return;
+    }
+    if (resetPasswordModal.newPassword !== resetPasswordModal.confirmPassword) {
+      setResetPasswordModal(prev => ({ ...prev, error: 'As senhas digitadas não coincidem' }));
+      return;
+    }
+
+    setResetPasswordModal(prev => ({ ...prev, loading: true, error: '' }));
+    try {
+      await updateDoc(doc(db, 'users', resetPasswordModal.user.id), {
+        password: resetPasswordModal.newPassword
       });
-      await fetchAllData();
+      const targetName = resetPasswordModal.user.username;
+      setResetPasswordModal({
+        isOpen: false,
+        user: null,
+        newPassword: '',
+        confirmPassword: '',
+        loading: false,
+        error: '',
+        showPassword: false
+      });
+      showToast(`Senha de "${targetName}" redefinida com sucesso!`);
     } catch (err: any) {
-      showToast(err?.message || 'Erro ao alterar nível de acesso.', 'error');
+      setResetPasswordModal(prev => ({
+        ...prev,
+        loading: false,
+        error: 'Erro ao redefinir senha: ' + (err?.message || 'Verifique suas permissões')
+      }));
     }
   };
 
@@ -947,16 +1226,12 @@ function MainApp() {
       Object.entries(dataToUpdate).filter(([_, v]) => v !== undefined)
     );
     try {
-      await apiFetch(`/api/clients/${editingClientId}`, {
-        method: 'PUT',
-        body: JSON.stringify(cleanData),
-      });
-      await fetchAllData();
+      await updateDoc(doc(db, 'clients', editingClientId), cleanData);
       setEditingClientId(null);
       setEditClientForm({});
       showToast('Cliente atualizado com sucesso!');
-    } catch (err: any) {
-      showToast(err?.message || 'Erro ao atualizar cliente.', 'error');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `clients/${editingClientId}`);
     }
   };
 
@@ -1045,6 +1320,28 @@ function MainApp() {
             >
               {isRegistering ? 'Já tenho uma conta? Entrar' : 'Não tem conta? Criar agora'}
             </button>
+
+            {!isRegistering && (
+              <>
+                <div className="relative my-6">
+                  <div className="absolute inset-0 flex items-center">
+                    <div className="w-full border-t border-neutral-200"></div>
+                  </div>
+                  <div className="relative flex justify-center text-xs uppercase">
+                    <span className="bg-white px-2 text-neutral-500 font-bold">Ou</span>
+                  </div>
+                </div>
+
+                <button 
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  className="w-full bg-white border border-neutral-300 text-neutral-700 font-bold py-3.5 rounded-xl hover:bg-neutral-50 transition-all flex items-center justify-center gap-3 shadow-sm"
+                >
+                  <img src="https://www.google.com/favicon.ico" alt="Google" className="w-5 h-5" />
+                  Entrar com Google
+                </button>
+              </>
+            )}
           </form>
           
           <p className="text-center text-neutral-400 text-xs mt-8 uppercase tracking-widest font-semibold">
@@ -1342,6 +1639,105 @@ function MainApp() {
                   className="px-6 py-2.5 bg-blue-600 text-white hover:bg-blue-700 rounded-xl font-bold shadow-lg shadow-blue-200 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Salvar Fornecedor
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Password Modal */}
+      {resetPasswordModal.isOpen && resetPasswordModal.user && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white p-6 md:p-8 rounded-3xl shadow-2xl max-w-md w-full border border-neutral-100">
+            <div className="flex justify-between items-center mb-6">
+              <div className="flex items-center gap-3">
+                <div className="p-3 bg-amber-100 text-amber-700 rounded-2xl">
+                  <Key size={24} />
+                </div>
+                <div>
+                  <h3 className="text-xl font-bold text-neutral-900">Redefinir Senha</h3>
+                  <p className="text-xs text-neutral-500 font-medium">
+                    Usuário: <span className="font-bold text-neutral-800">{resetPasswordModal.user.username}</span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetPasswordModal(prev => ({ ...prev, isOpen: false }))}
+                className="text-neutral-400 hover:text-neutral-600 p-1.5 rounded-lg hover:bg-neutral-100 transition-colors"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveResetPassword} className="space-y-4">
+              <div>
+                <label className="block text-sm font-semibold text-neutral-700 mb-1.5">Nova Senha *</label>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-neutral-400">
+                    <Lock size={18} />
+                  </div>
+                  <input
+                    type={resetPasswordModal.showPassword ? 'text' : 'password'}
+                    required
+                    minLength={4}
+                    value={resetPasswordModal.newPassword}
+                    onChange={e => setResetPasswordModal(prev => ({ ...prev, newPassword: e.target.value, error: '' }))}
+                    className="w-full pl-11 pr-11 py-3 bg-neutral-50 border border-neutral-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all outline-none"
+                    placeholder="Mínimo 4 caracteres"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setResetPasswordModal(prev => ({ ...prev, showPassword: !prev.showPassword }))}
+                    className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-neutral-400 hover:text-neutral-600"
+                  >
+                    {resetPasswordModal.showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-sm font-semibold text-neutral-700 mb-1.5">Confirmar Nova Senha *</label>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-neutral-400">
+                    <Lock size={18} />
+                  </div>
+                  <input
+                    type={resetPasswordModal.showPassword ? 'text' : 'password'}
+                    required
+                    minLength={4}
+                    value={resetPasswordModal.confirmPassword}
+                    onChange={e => setResetPasswordModal(prev => ({ ...prev, confirmPassword: e.target.value, error: '' }))}
+                    className="w-full pl-11 pr-4 py-3 bg-neutral-50 border border-neutral-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all outline-none"
+                    placeholder="Repita a nova senha"
+                  />
+                </div>
+              </div>
+
+              {resetPasswordModal.error && (
+                <div className="bg-red-50 text-red-600 p-3.5 rounded-xl text-sm font-medium flex items-center gap-2 border border-red-100">
+                  <AlertCircle size={16} />
+                  {resetPasswordModal.error}
+                </div>
+              )}
+
+              <div className="flex gap-3 pt-4">
+                <button
+                  type="button"
+                  onClick={() => setResetPasswordModal(prev => ({ ...prev, isOpen: false }))}
+                  className="flex-1 bg-neutral-100 text-neutral-700 font-bold py-3.5 rounded-xl hover:bg-neutral-200 transition-all"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={resetPasswordModal.loading}
+                  className="flex-[1.5] bg-amber-600 text-white font-bold py-3.5 rounded-xl hover:bg-amber-700 transition-all shadow-lg shadow-amber-200 flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Key size={18} />
+                  {resetPasswordModal.loading ? 'Salvando...' : 'Salvar Nova Senha'}
                 </button>
               </div>
             </form>
@@ -2465,7 +2861,16 @@ function MainApp() {
                               </button>
                             </td>
                             <td className="p-4">
-                              <div className="flex items-center justify-center gap-1">
+                              <div className="flex items-center justify-center gap-1.5">
+                                <button
+                                  onClick={() => handleOpenResetPassword(u)}
+                                  className="text-amber-600 hover:bg-amber-50 hover:text-amber-700 px-2.5 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-semibold border border-amber-200/80 bg-amber-50/50 disabled:opacity-30 disabled:cursor-not-allowed"
+                                  disabled={user?.role === 'viewer'}
+                                  title={user?.role === 'viewer' ? "Apenas visualização" : `Redefinir senha de ${u.username}`}
+                                >
+                                  <Key size={14} />
+                                  <span>Redefinir Senha</span>
+                                </button>
                                 <button 
                                   onClick={() => confirmDelete(u.id, 'user' as any)}
                                   className="text-red-600 hover:bg-red-50 p-2 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
